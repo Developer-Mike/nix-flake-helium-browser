@@ -32,7 +32,7 @@ set -euo pipefail
 UPSTREAM=${UPSTREAM:-imputnet/helium-linux}
 QUARANTINE_DAYS=${QUARANTINE_DAYS:-7}
 BRANCH_PREFIX=${BRANCH_PREFIX:-helium-update/}
-ASSET_REGEX=${ASSET_REGEX:-_amd64\.deb$}
+
 BOT_LOGIN=${BOT_LOGIN:-github-actions[bot]}
 PROPOSE_VERSION=${PROPOSE_VERSION:-}
 SKIP_QUARANTINE=${SKIP_QUARANTINE:-false}
@@ -50,10 +50,15 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 RELEASES_JSON=$WORK_DIR/releases.json
 PR_BODY_FILE=$WORK_DIR/pr-body.md
 
-BOT_PR_FIELDS='number,headRefName,createdAt,headRefOid,author,isCrossRepository,title,mergedAt'
+BOT_PR_FIELDS='number,headRefName,baseRefName,createdAt,headRefOid,author,isCrossRepository,title,mergedAt'
+# The head branch must live in this repository (a fork PR can carry an arbitrary
+# head branch name), the PR must be authored by the token's bot account, and it
+# must target `main` — `gh pr merge` has no --base flag, so the base has to be
+# rejected here instead of being chosen at merge time.
 BOT_PR_JQ="[.[] | select(.headRefName | startswith(\"$BRANCH_PREFIX\"))
              | select(.isCrossRepository == false)
-             | select(.author.login == \"$BOT_LOGIN\")]"
+             | select(.author.login == \"$BOT_LOGIN\")
+             | select(.baseRefName == \"main\")]"
 
 # --- helpers ----------------------------------------------------------------
 
@@ -61,6 +66,9 @@ summary() { printf '%s\n' "$1"; printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"; }
 die() { summary "$1"; exit 1; }
 
 current_version() { grep -oP 'version = "\K[^"]+' "$NIX_FILE"; }
+# Same, but read from a freshly fetched origin/main rather than the worktree.
+main_version() { git show "origin/main:$NIX_FILE" | grep -oP 'version = "\K[^"]+'; }
+fetch_main() { git fetch --quiet origin main; }
 version_gt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }
 is_version() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)*$ ]]; }
 
@@ -74,8 +82,16 @@ eligible_epoch() {
 }
 eligible_at() { fmt_epoch "$(eligible_epoch "$@")"; }
 
-deb_url() { printf 'https://github.com/%s/releases/download/%s/helium-bin_%s-1_amd64.deb\n' "$UPSTREAM" "$1" "$1"; }
-prefetch_hash() { nix store prefetch-file --json "$(deb_url "$1")" | jq -r .hash; }
+deb_name() { printf 'helium-bin_%s-1_amd64.deb\n' "$1"; }
+deb_url() { printf 'https://github.com/%s/releases/download/%s/%s\n' "$UPSTREAM" "$1" "$(deb_name "$1")"; }
+prefetch_hash() { timeout 180 nix store prefetch-file --json "$(deb_url "$1")" | jq -r .hash; }
+
+# Masks the two managed values so the rest of the file can be compared.
+normalize_nix() {
+  sed -E \
+    -e 's|^([[:space:]]*version[[:space:]]*=[[:space:]]*")[^"]*(".*)$|\1@\2|' \
+    -e 's|^([[:space:]]*sha256[[:space:]]*=[[:space:]]*")[^"]*(".*)$|\1@\2|'
+}
 
 bot_identity() {
   git config user.name "github-actions[bot]"
@@ -100,14 +116,17 @@ push_branch() {
 
 fetch_releases() { gh api "repos/$UPSTREAM/releases?per_page=30" > "$RELEASES_JSON"; }
 
-# "<published_at>\t<asset_updated_at>\t<asset_size>" for the amd64 .deb of $1,
-# empty when the release or that asset is unavailable.
+# "<published_at>\t<asset_updated_at>\t<asset_size>" for the exact .deb that
+# helium.nix pins, empty when the release or that asset is unavailable. Matching
+# the exact asset name (not a loose regex) keeps the timestamps used for the
+# quarantine window tied to the artifact whose hash we pin.
 release_meta() {
-  jq -r --arg v "$1" --arg re "$ASSET_REGEX" '
+  jq -r --arg v "$1" --arg name "$(deb_name "$1")" '
     [.[] | select(.draft == false and .prerelease == false)]
-    | map(select((.tag_name | sub("^v"; "")) == $v)) | first
+    | map(select(.tag_name != null and .published_at != null)
+          | select((.tag_name | sub("^v"; "")) == $v)) | first
     | if . == null then empty
-      else [.assets[] | select(.name | test($re))] as $a
+      else [.assets[] | select(.name == $name)] as $a
       | if ($a | length) == 0 then empty
         else "\(.published_at)\t\($a | map(.updated_at) | max)\t\($a | map(.size) | max)"
         end
@@ -116,10 +135,11 @@ release_meta() {
 
 newest_release_version() {
   jq -r '[.[] | select(.draft == false and .prerelease == false)]
+    | map(select(.tag_name != null and .published_at != null))
     | sort_by(.published_at) | last | .tag_name // empty' "$RELEASES_JSON" | sed 's/^v//'
 }
 
-# Quarantine PRs owned by this workflow: same-repo branch, bot-authored.
+# Quarantine PRs owned by this workflow (see BOT_PR_JQ).
 # $1 = PR state, $2 = optional search query.
 bot_prs() {
   local -a extra=()
@@ -184,7 +204,7 @@ open_quarantine_pr() {
   branch=$BRANCH_PREFIX$version
 
   bot_identity
-  git checkout -b "$branch" origin/main
+  git checkout -B "$branch" origin/main
 
   hash=$(prefetch_hash "$version")
   set_nix_pin "$version" "$hash"
@@ -194,7 +214,7 @@ open_quarantine_pr() {
   git commit -m "chore: update Helium to $version"
   push_branch "$branch"
 
-  eligible=$(eligible_at "$(epoch "$published")" "$(epoch "$asset_at")")
+  eligible=$(eligible_at "$(epoch "$published")" "$(epoch "$asset_at")" "$(date -u +%s)")
   write_pr_body "$version" "$published" "$asset_at" "$asset_size" "$hash" "$eligible"
 
   if ! create_out=$(gh pr create \
@@ -215,6 +235,8 @@ open_quarantine_pr() {
 repin_quarantine_pr() {
   local number=$1 branch=$2 version=$3 published=$4 asset_at=$5 asset_size=$6 hash eligible body old_asset_at
 
+  is_version "$version" || die "Unexpected version string '$version'; refusing to re-pin $branch."
+
   bot_identity
   git fetch origin "$branch"
   git checkout -B "$branch" "origin/$branch"
@@ -229,17 +251,23 @@ repin_quarantine_pr() {
     git push origin "$branch"
   fi
 
-  eligible=$(eligible_at "$(epoch "$published")" "$(epoch "$asset_at")")
+  eligible=$(eligible_at "$(epoch "$published")" "$(epoch "$asset_at")" "$(date -u +%s)")
   body=$(gh pr view "$number" --json body --jq .body)
   old_asset_at=$(pr_meta "$body" asset_updated_at)
   body=$(sed -e "s/^asset_updated_at: .*/asset_updated_at: $asset_at/" \
              -e "s/^asset_size: .*/asset_size: $asset_size/" \
              -e "s/^sha256: .*/sha256: $hash/" \
              -e "s/| Eligible for merge | .* |/| Eligible for merge | **$eligible** |/" <<<"$body")
+  # The pin is already pushed at this point: a failure to update the body or add
+  # the comment must not abort the run (the window is recomputed from the API
+  # timestamps on every release run anyway).
   printf '%s\n' "$body" > "$PR_BODY_FILE"
-  gh pr edit "$number" --body-file "$PR_BODY_FILE"
-
-  gh pr comment "$number" --body "Upstream re-uploaded the \`$version\` release asset (now: $asset_at). The pinned hash was updated to \`$hash\` and the quarantine window restarted; this PR is eligible from **$eligible**."
+  if ! edit_out=$(gh pr edit "$number" --body-file "$PR_BODY_FILE" 2>&1); then
+    summary "Re-pinned $version, but could not update the PR body: $edit_out"
+  fi
+  if ! comment_out=$(gh pr comment "$number" --body "Upstream re-uploaded the \`$version\` release asset (now: $asset_at). The pinned hash was updated to \`$hash\` and the quarantine window restarted; this PR is eligible from **$eligible**." 2>&1); then
+    summary "Re-pinned $version, but could not comment on the PR: $comment_out"
+  fi
   summary "Upstream re-uploaded the $version asset (asset_updated_at: ${old_asset_at:-unknown} -> $asset_at). Re-pinned the hash; the quarantine window restarts."
 }
 
@@ -249,55 +277,64 @@ repin_quarantine_pr() {
 # summary explaining why) if anything is off; never merges unverified content.
 verify_pr() {
   local number=$1 branch=$2 head_oid=$3 version=$4
-  local changed tip pinned_version pinned_hash base changed_lines removed added upstream_hash
+  local changed tip base base_nix head_nix pinned_version pinned_hash upstream_hash
+
+  # Every command substitution below is checked explicitly: the caller uses
+  # `verify_pr ... || continue`, which disables `set -e` for this whole call
+  # tree, so nothing here may rely on the shell aborting on failure.
 
   # 1. A plain dotted version, so nothing odd can reach the asset URL.
   is_version "$version" ||
     { summary "PR #$number has an unexpected version ($version) in its branch name; not merging."; return 1; }
 
   # 2. Exactly one file may change.
-  changed=$(gh pr diff "$number" --name-only)
+  changed=$(gh pr diff "$number" --name-only) ||
+    { summary "PR #$number: could not read its diff; not merging."; return 1; }
   [ "$changed" = "$NIX_FILE" ] ||
     { summary "PR #$number changes unexpected files ($(tr '\n' ' ' <<<"$changed")); not merging."; return 1; }
 
-  # 3. Verify the committed head, not "whatever the branch points at now".
-  git fetch --quiet origin "$branch"
-  tip=$(git rev-parse "origin/$branch")
+  # 3. Verify the committed head, not "whatever the branch points at now", and
+  #    refresh main so the base below is current.
+  git fetch --quiet origin main "$branch" ||
+    { summary "PR #$number: could not fetch main/$branch; not merging."; return 1; }
+  tip=$(git rev-parse "origin/$branch") ||
+    { summary "PR #$number: branch $branch is gone; not merging."; return 1; }
   [ "$tip" = "$head_oid" ] ||
     { summary "PR #$number moved during verification ($head_oid -> $tip); not merging."; return 1; }
 
-  pinned_version=$(git show "$head_oid:$NIX_FILE" | grep -oP 'version = "\K[^"]+')
-  pinned_hash=$(git show "$head_oid:$NIX_FILE" | grep -oP 'sha256 = "\K[^"]+')
-
-  # 4. The pinned version must be the one the branch claims.
-  [ "$pinned_version" = "$version" ] ||
-    { summary "PR #$number pins $pinned_version but its branch claims $version; not merging."; return 1; }
-
-  # 5. Against the merge base, only the `version` and `sha256` values may differ:
-  #    no added attributes, hooks, comments or whitespace games, because the
-  #    merged helium.nix is evaluated (and its code run) by users.
-  base=$(git merge-base origin/main "$head_oid" || true)
-  [ -n "$base" ] ||
+  # 4. Everything outside the two managed values must be byte-identical to the
+  #    merge base. The values are masked, so anything else that differs — an
+  #    extra line, a changed comment, or an injected `; evil = ...` appended to
+  #    the same line — shows up as a difference and is rejected. Merged
+  #    helium.nix is evaluated (and its code run) by users, hence a hard gate.
+  base=$(git merge-base origin/main "$head_oid") ||
     { summary "PR #$number shares no history with main; not merging."; return 1; }
 
-  changed_lines=$(git --no-pager diff --no-color --unified=0 "$base" "$head_oid" -- "$NIX_FILE" |
-    grep -E '^[+-]' | grep -Ev '^(\+\+\+|---)' || true)
+  base_nix=$(git show "$base:$NIX_FILE") ||
+    { summary "PR #$number: cannot read $NIX_FILE at the merge base; not merging."; return 1; }
+  head_nix=$(git show "$head_oid:$NIX_FILE") ||
+    { summary "PR #$number: cannot read $NIX_FILE at its head; not merging."; return 1; }
 
-  [ -n "$changed_lines" ] ||
+  [ "$base_nix" != "$head_nix" ] ||
     { summary "PR #$number does not change $NIX_FILE; not merging."; return 1; }
 
-  if grep -qvE '^[+-][[:space:]]*(version|sha256) = "' <<<"$changed_lines"; then
-    summary "PR #$number modifies more than version/sha256 in $NIX_FILE; not merging."
+  if [ "$(normalize_nix <<<"$base_nix")" != "$(normalize_nix <<<"$head_nix")" ]; then
+    summary "PR #$number modifies more than the version/sha256 values in $NIX_FILE; not merging."
     return 1
   fi
 
-  removed=$(grep -c '^-' <<<"$changed_lines" || true)
-  added=$(grep -c '^+' <<<"$changed_lines" || true)
-  [ "$removed" -eq "$added" ] ||
-    { summary "PR #$number adds or removes lines in $NIX_FILE; not merging."; return 1; }
+  pinned_version=$(git show "$head_oid:$NIX_FILE" | grep -oP 'version = "\K[^"]+') ||
+    { summary "PR #$number: no version in $NIX_FILE at $head_oid; not merging."; return 1; }
+  pinned_hash=$(git show "$head_oid:$NIX_FILE" | grep -oP 'sha256 = "\K[^"]+') ||
+    { summary "PR #$number: no sha256 in $NIX_FILE at $head_oid; not merging."; return 1; }
+
+  # 5. The pinned version must be the one the branch claims.
+  [ "$pinned_version" = "$version" ] ||
+    { summary "PR #$number pins $pinned_version but its branch claims $version; not merging."; return 1; }
 
   # 6. The hash must be what upstream serves right now.
-  upstream_hash=$(prefetch_hash "$version")
+  upstream_hash=$(prefetch_hash "$version") ||
+    { summary "PR #$number: could not prefetch the upstream artifact; not merging."; return 1; }
   [ "$pinned_hash" = "$upstream_hash" ] ||
     { summary "PR #$number pins $pinned_hash but upstream now serves $upstream_hash; not merging (the propose job will re-pin and restart the window)."; return 1; }
 }
@@ -367,10 +404,11 @@ action_propose() {
 
 action_release() {
   local current prs number branch created head_oid version meta published asset_at eligible_ts
-  local eligible_human reason merge_out
+  local eligible_human reason merge_out del_out
 
-  current=$(current_version)
   fetch_releases
+  fetch_main
+  current=$(main_version)
 
   prs=$(bot_prs open)
   if [ "$(jq 'length' <<<"$prs")" -eq 0 ]; then
@@ -412,9 +450,18 @@ action_release() {
 
     verify_pr "$number" "$branch" "$head_oid" "$version" || continue
 
+    # Re-read main after the verification fetch: a newer version merged while
+    # this PR was quarantined must never be downgraded by the squash merge.
+    current=$(main_version)
+    if ! version_gt "$version" "$current"; then
+      summary "main moved to $current while PR #$number was pending; not merging $version."
+      continue
+    fi
+
     # The PR title is reused as the squash commit subject, keeping the history
     # style intact; --match-head-commit pins the merge to the reviewed commit.
-    if ! merge_out=$(gh pr merge "$number" --squash --delete-branch \
+    # --delete-branch is not used: a failed cleanup would mask a real merge.
+    if ! merge_out=$(gh pr merge "$number" --squash \
           --subject "chore: update Helium to $version" \
           --match-head-commit "$head_oid" 2>&1); then
       summary "Could not merge PR #$number: $merge_out"
@@ -423,6 +470,10 @@ action_release() {
       exit 1
     fi
     summary "Merged PR #$number: Helium $version ($reason)."
+
+    if ! del_out=$(gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch" 2>&1); then
+      summary "Merged, but could not delete branch $branch (harmless): $del_out"
+    fi
     break
   done < <(jq -r 'sort_by(.createdAt) | .[] | [.number, .headRefName, .createdAt, .headRefOid] | @tsv' <<<"$prs")
 }

@@ -97,6 +97,13 @@ Manual runs (`workflow_dispatch`) accept `propose_version` to pin a specific ver
 `skip_quarantine` to merge the pending PR immediately (e.g. for a Chromium security release).
 The current state of a quarantine is always visible in the run summary.
 
+These inputs are escape hatches that bypass parts of the policy, so they are only as strong as
+who may dispatch the workflow (write access). `skip_quarantine` skips only the waiting period —
+identity, content and hash checks plus the no-downgrade guard still run. `propose_version` skips
+only the "is this the newest release" selection — the one-PR-at-a-time queue, manual-block and
+downgrade checks still run. Gate dispatches with an Environment with required reviewers if you
+want a second pair of eyes on either.
+
 Repository requirements for the workflow to open and merge its own PRs:
 
 - **Settings → Actions → General → Workflow permissions**: enable “Allow GitHub Actions to create

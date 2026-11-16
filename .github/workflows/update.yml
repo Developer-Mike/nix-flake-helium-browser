@@ -8,11 +8,21 @@ name: Update Helium Browser
 #
 # The policy, the merge gate and the identity checks live in
 # .github/scripts/helium.sh — read it together with this file. In short, a merge
-# requires all of: same-repository head branch, PR authored by the token's bot
-# account (GitHub account, not spoofable commit metadata), only helium.nix and
-# only its `version`/`sha256` lines changed, version equal to the branch name,
-# hash equal to a fresh prefetch of the upstream asset, and the merge pinned to
-# the reviewed commit (--match-head-commit).
+# requires all of: same-repository head branch targeting `main`, PR authored by
+# the token's bot account (GitHub account, not spoofable commit metadata), only
+# helium.nix changed and only its `version`/`sha256` values, version equal to the
+# branch name, hash equal to a fresh prefetch of the upstream asset, and the
+# merge pinned to the reviewed commit (--match-head-commit).
+#
+# The two manual inputs are escape hatches that deliberately bypass parts of the
+# policy and therefore are only as strong as the permission on
+# `workflow_dispatch`: they require write access to this repository, so treat
+# that (and org-level "who may run workflows") as part of the trust model. Use
+# an Environment with required reviewers if dispatches should be gated:
+#   skip_quarantine  skips only the 7-day wait (identity/content/hash checks and
+#                    the no-downgrade guard still run),
+#   propose_version  skips only the "is this the newest release?" selection
+#                    (one-PR-at-a-time, manual-block and downgrade checks still run).
 
 on:
   schedule:
@@ -41,7 +51,6 @@ env:
   UPSTREAM: imputnet/helium-linux
   QUARANTINE_DAYS: '7'
   BRANCH_PREFIX: 'helium-update/'
-  ASSET_REGEX: '_amd64\.deb$'
   # Login of the actor behind `${{ github.token }}`; only PRs authored by it count.
   BOT_LOGIN: 'github-actions[bot]'
 
