@@ -1,23 +1,57 @@
 name: Update Helium Browser
 
+# Upstream releases go through a quarantine PR instead of being pushed straight
+# to `main`: `propose` opens `helium-update/<version>` (bumping helium.nix and
+# verifying the build), the PR sits for QUARANTINE_DAYS, then `release`
+# squash-merges it. Closing a quarantine PR without merging it blocks that
+# version permanently.
+#
+# The policy, the merge gate and the identity checks live in
+# .github/scripts/helium.sh — read it together with this file. In short, a merge
+# requires all of: same-repository head branch, PR authored by the token's bot
+# account (GitHub account, not spoofable commit metadata), only helium.nix and
+# only its `version`/`sha256` lines changed, version equal to the branch name,
+# hash equal to a fresh prefetch of the upstream asset, and the merge pinned to
+# the reviewed commit (--match-head-commit).
+
 on:
   schedule:
     - cron: '0 8 * * *'
   workflow_dispatch:
+    inputs:
+      propose_version:
+        description: 'Propose this exact version instead of the newest upstream release (e.g. 0.21.4.1)'
+        type: string
+        required: false
+      skip_quarantine:
+        description: 'Merge the pending quarantine PR immediately, without waiting for the window'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
   pull-requests: write
 
-jobs:
-  update:
-    runs-on: ubuntu-latest
+concurrency:
+  group: helium-update
+  cancel-in-progress: false
 
+env:
+  UPSTREAM: imputnet/helium-linux
+  QUARANTINE_DAYS: '7'
+  BRANCH_PREFIX: 'helium-update/'
+  ASSET_REGEX: '_amd64\.deb$'
+  # Login of the actor behind `${{ github.token }}`; only PRs authored by it count.
+  BOT_LOGIN: 'github-actions[bot]'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          token: ${{ secrets.PULL_REQUET_KEY }}
           ref: main
           fetch-depth: 0
 
@@ -26,55 +60,31 @@ jobs:
         with:
           nix_path: nixpkgs=channel:nixos-unstable
 
-      - name: Check for Helium updates
-        id: check_update
-        run: |
-          CURRENT=$(grep -oP 'version = "\K[^"]+' helium.nix)
-          LATEST=$(curl -s https://api.github.com/repos/imputnet/helium-linux/releases/latest | jq -r .tag_name)
-          LATEST=$(echo "$LATEST" | sed 's/^v//')
-
-          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
-          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
-
-          if [ "$CURRENT" != "$LATEST" ] && [ -n "$LATEST" ]; then
-            echo "update_needed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "update_needed=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Update version in helium.nix
-        if: steps.check_update.outputs.update_needed == 'true'
-        run: |
-          sed -i "s/version = \"[^\"]*\"/version = \"${{ steps.check_update.outputs.latest }}\"/" helium.nix
-
-      - name: Calculate new hash
-        if: steps.check_update.outputs.update_needed == 'true'
-        id: hash
-        run: |
-          VERSION="${{ steps.check_update.outputs.latest }}"
-          URL="https://github.com/imputnet/helium-linux/releases/download/${VERSION}/helium-bin_${VERSION}-1_amd64.deb"
-          HASH=$(nix store prefetch-file --json "$URL" | jq -r .hash)
-          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
-
-      - name: Update hash in helium.nix
-        if: steps.check_update.outputs.update_needed == 'true'
-        run: |
-          sed -i "s|sha256 = \"[^\"]*\"|sha256 = \"${{ steps.hash.outputs.hash }}\"|" helium.nix
-
-      - name: Test build
-        if: steps.check_update.outputs.update_needed == 'true'
-        run: |
-          nix build .#helium
-
-      - name: Commit and push changes
-        if: steps.check_update.outputs.update_needed == 'true'
+      - name: Merge quarantine PRs whose window has elapsed
         env:
-          TOKEN: ${{ secrets.PULL_REQUET_KEY }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch origin main
-          git checkout -B main origin/main
-          git add helium.nix
-          git commit -m "chore: update Helium to ${{ steps.check_update.outputs.latest }}" || echo "No changes to commit"
-          git push https://$TOKEN@github.com/${{ github.repository }}.git main
+          GH_TOKEN: ${{ github.token }}
+          SKIP_QUARANTINE: ${{ inputs.skip_quarantine }}
+        run: bash .github/scripts/helium.sh release
+
+  propose:
+    # Runs after `release` so a merge never races a freshly opened PR, and so a
+    # just-merged version is already visible in helium.nix.
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v27
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Propose quarantine PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROPOSE_VERSION: ${{ inputs.propose_version }}
+        run: bash .github/scripts/helium.sh propose

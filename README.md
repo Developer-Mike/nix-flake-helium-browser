@@ -58,12 +58,54 @@ This approach is similar to how [Vivaldi](https://github.com/NixOS/nixpkgs/blob/
 ├── README.ru.md                # Russian translation
 ├── README.zh.md                # Chinese translation
 ├── helium-logo.png            # Helium logo
-└── modules/
-    ├── nixos/
-    │   └── default.nix        # NixOS module
-    └── home-manager/
-        └── default.nix        # Home Manager module
+├── modules/
+│   ├── nixos/
+│   │   └── default.nix        # NixOS module
+│   └── home-manager/
+│       └── default.nix        # Home Manager module
+└── .github/
+    ├── workflows/
+    │   └── update.yml         # Daily update/quarantine workflow
+    └── scripts/
+        └── helium.sh          # Quarantine logic + merge gate
 ```
+
+---
+
+## 🔄 Update Policy
+
+Upstream releases are never pushed straight to `main`. They go through a **quarantine PR**
+(`.github/workflows/update.yml` + `.github/scripts/helium.sh`, runs daily):
+
+1. A PR on the branch `helium-update/<version>` bumps `helium.nix` and builds the package.
+2. The PR stays open for **7 days**, counted from the latest of the upstream release date, the
+   release asset's upload date, and the PR creation date. If upstream re-uploads the asset,
+   the hash is re-pinned and the window restarts.
+3. Once the window has elapsed, the PR is squash-merged automatically.
+
+Only PRs opened by the workflow itself are considered (same-repository branch, authored by the
+bot — checked on the GitHub account, not on commit author/email, which is spoofable). Before
+merging, the content is re-verified against upstream and fails closed: only `helium.nix` may be
+touched, only its `version` and `sha256` lines may differ from `main`, the version must match the
+branch name, the pinned hash must still match a fresh prefetch of the release asset, and the
+merge is pinned to the reviewed commit.
+
+Closing a quarantine PR **without merging** permanently blocks that exact version — it is
+never proposed again. Only a later upstream release gets a new PR.
+
+Manual runs (`workflow_dispatch`) accept `propose_version` to pin a specific version and
+`skip_quarantine` to merge the pending PR immediately (e.g. for a Chromium security release).
+The current state of a quarantine is always visible in the run summary.
+
+Repository requirements for the workflow to open and merge its own PRs:
+
+- **Settings → Actions → General → Workflow permissions**: enable “Allow GitHub Actions to create
+  and approve pull requests”, otherwise `gh pr create` fails.
+- **Rulesets / branch protection on `main`**: required reviews, required status checks or a
+  restricted push allow-list block the bot's squash merge. Add the GitHub Actions app to the
+  ruleset's bypass list, or drop those requirements for `main`.
+- Restricting who may open pull requests to collaborators is fine: the workflow acts as
+  `github-actions[bot]` and only ever merges PRs it created itself.
 
 ---
 
